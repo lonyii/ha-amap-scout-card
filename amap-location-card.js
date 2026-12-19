@@ -16,7 +16,7 @@
  *   · iPhone Safari：touch-action 手势治理、固定 px 高度、WebGL 探测、点击兜底
  * ============================================================================= */
 
-const ALC_VERSION = '1.5.0';
+const ALC_VERSION = '1.6.0';
 const ALC_CARD_TAG = 'amap-scout';
 const ALC_EDITOR_TAG = 'amap-scout-editor';
 
@@ -1303,22 +1303,41 @@ class CanvasFallbackMap {
   _bindGestures() {
     const h = this.host;
     h.style.touchAction = 'none';
-    const AXIS_TH = 6;   // 超过 6px 才判定方向，避免抖动
-    let drag = null;     // 单指起点：{x, y, center, zoom, axis, moved}
-    let pinch = null;    // {dist, zoom} 捏合起点
+    const MOVE_TH = 6;     // 超过 6px 才算拖动，否则视为轻点
+    const ARM_MS = 700;    // 轻点后多久内再次按下算「缩放预备」
+    let drag = null;       // 单指起点：{x, y, center, zoom, zoomPending, moved}
+    let pinch = null;      // {dist, zoom}
+    let armedUntil = 0;    // 轻点武装的截止时间；上次轻点后短时间内再按下=缩放
+    let armTimer = null;
+
+    // 轻点一下：进入「缩放预备」状态（仅光标提示，无工具栏）
+    const armZoom = () => {
+      armedUntil = Date.now() + ARM_MS;
+      h.classList.add('alc-armed');
+      clearTimeout(armTimer);
+      armTimer = setTimeout(() => { armedUntil = 0; h.classList.remove('alc-armed'); }, ARM_MS);
+    };
+    const disarm = () => {
+      armedUntil = 0;
+      h.classList.remove('alc-armed');
+      clearTimeout(armTimer);
+    };
 
     h.addEventListener('pointerdown', (e) => {
       if (e.target.closest('.alc-fm-controls')) return;
       this._pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
       if (this._pointers.size === 1) {
+        const zoomPending = Date.now() < armedUntil;   // 上一次轻点武装的窗口内 → 本次拖动是缩放
+        disarm();
         drag = {
           x: e.clientX, y: e.clientY,
           center: this.center.slice(),
           zoom: this.zoom,
-          axis: null, moved: false,
+          zoomPending, moved: false,
         };
       } else if (this._pointers.size === 2) {
         drag = null;
+        disarm();
         const pts = [...this._pointers.values()];
         pinch = { dist: Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y), zoom: this.zoom };
       }
@@ -1342,14 +1361,10 @@ class CanvasFallbackMap {
       if (!drag) return;
       const dx = e.clientX - drag.x;
       const dy = e.clientY - drag.y;
-      // 首段位移判定方向：纵向占优→缩放，否则平移；一旦锁定本次拖动不再切换
-      if (!drag.axis && Math.hypot(dx, dy) >= AXIS_TH) {
-        drag.axis = Math.abs(dy) > Math.abs(dx) * 1.2 ? 'zoom' : 'pan';
-      }
-      if (!drag.axis) return;
+      if (!drag.moved && Math.hypot(dx, dy) < MOVE_TH) return;   // 未达阈值：仍可能是轻点
       drag.moved = true;
       e.preventDefault();
-      if (drag.axis === 'zoom') {
+      if (drag.zoomPending) {
         const z = clamp(drag.zoom - dy / 60, 3, 19);   // 浮点平滑，上滑放大
         this.setZoom(z, true, true);                   // quiet：拖动中不逐帧重检索
       } else {
@@ -1364,19 +1379,20 @@ class CanvasFallbackMap {
     });
 
     const endPointer = (e) => {
+      const wasDrag = drag;
       this._pointers.delete(e.pointerId);
       if (this._pointers.size < 2) pinch = null;
       if (this._pointers.size === 0) {
-        if (drag && drag.moved) {
+        if (wasDrag && wasDrag.moved) {
           // 平移/缩放抬手：补一次视野回调，让 auto 半径重算 / POI 重检索
           this.onViewChange(this.center, this.zoom);
           this.onZoom(this.zoom, this.viewportRadius());
         }
         drag = null;
       } else if (this._pointers.size === 1) {
-        // 剩一根手指：重新开始方向判定，避免接着上一根的状态跳变
+        // 剩一根手指：重新开始判定（不继承缩放预备），避免状态跳变
         const p = [...this._pointers.values()][0];
-        drag = { x: p.x, y: p.y, center: this.center.slice(), zoom: this.zoom, axis: null, moved: false };
+        drag = { x: p.x, y: p.y, center: this.center.slice(), zoom: this.zoom, zoomPending: false, moved: true };
       }
     };
     h.addEventListener('pointerup', endPointer);
@@ -1388,7 +1404,7 @@ class CanvasFallbackMap {
       this.setZoom(this.zoom + (e.deltaY < 0 ? 1 : -1), false);
     }, { passive: false });
 
-    // 轻点空白 → 关弹窗（与高德底图模式对齐）
+    // 轻点（按下→抬起、位移小）：关弹窗 + 武装下一次拖动为缩放
     let down = null;
     h.addEventListener('pointerdown', (e) => {
       down = (e.target.closest && e.target.closest('.alc-fm-marker, .alc-fm-controls, .alc-fm-popup'))
@@ -1398,11 +1414,14 @@ class CanvasFallbackMap {
       const d = down;
       down = null;
       if (!d) return;
-      if (Math.hypot(e.clientX - d.x, e.clientY - d.y) > 8) return;   // 拖过就不算轻点
+      if (Math.hypot(e.clientX - d.x, e.clientY - d.y) > MOVE_TH) return;   // 拖过就不算轻点
       if (e.target.closest && e.target.closest('.alc-fm-marker, .alc-fm-controls, .alc-fm-popup')) return;
       this.closePopup();
       this.onBlankTap();
+      armZoom();   // 点一下 → 接下来 700ms 内的拖动是缩放
     });
+    // 销毁时清掉武装定时器
+    this._disarmGesture = disarm;
   }
 
   _pointerDistance() {
@@ -1725,6 +1744,7 @@ class CanvasFallbackMap {
   closePopup() { if (this.popup) { this.popup.hidden = true; this.popup.innerHTML = ''; } this._popupFor = null; }
 
   destroy() {
+    try { if (this._disarmGesture) this._disarmGesture(); } catch (e) { /* ignore */ }
     try { if (this._ro) this._ro.disconnect(); } catch (e) { /* ignore */ }
     if (this._tileRaf) {
       try { (window.cancelAnimationFrame || clearTimeout)(this._tileRaf); } catch (e) { /* ignore */ }
@@ -3043,20 +3063,33 @@ class AmapLocationCard extends HTMLElement {
     if (!layer || this._gesturesBound) return;
     this._gesturesBound = true;
     const pointers = new Map();
-    let drag = null;       // 单指起点：{x, y, center, zoom, anchor, axis, moved}
+    let drag = null;       // 单指起点：{x, y, center, zoom, anchor, zoomPending, moved}
     let pinch = null;      // {dist, zoom} 捏合起点
     let downAt = 0;
-    const AXIS_TH = 6;     // 超过 6px 才判定方向，避免抖动
+    const MOVE_TH = 6;     // 超过 6px 才算拖动，否则视为轻点
+    const ARM_MS = 700;    // 轻点后多久内再次按下算「缩放预备」
+    let armedUntil = 0;    // 轻点武装的截止时间
+    let armTimer = null;
     const dist2 = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
-    const makeDrag = (x, y) => {
+    const armZoom = () => {
+      armedUntil = Date.now() + ARM_MS;
+      layer.classList.add('alc-armed');
+      clearTimeout(armTimer);
+      armTimer = setTimeout(() => { armedUntil = 0; layer.classList.remove('alc-armed'); }, ARM_MS);
+    };
+    const disarm = () => {
+      armedUntil = 0;
+      layer.classList.remove('alc-armed');
+      clearTimeout(armTimer);
+    };
+    this._disarmGesture = disarm;
+    const makeDrag = (x, y, zoomPending) => {
       const wrap = this._els.mapWrap.getBoundingClientRect();
       return {
-        x, y,
+        x, y, zoomPending, moved: false,
         center: this._map ? this._map.getCenter() : null,
         zoom: toNum(this._map && this._map.getZoom()) || 16,
         anchor: { x: x - wrap.left, y: y - wrap.top },
-        axis: null,          // null 未定 | 'pan' 平移 | 'zoom' 缩放
-        moved: false,
       };
     };
 
@@ -3065,11 +3098,14 @@ class AmapLocationCard extends HTMLElement {
       try { layer.setPointerCapture(e.pointerId); } catch (err) { /* ignore */ }
       pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
       if (pointers.size === 1) {
-        drag = makeDrag(e.clientX, e.clientY);
+        const zoomPending = Date.now() < armedUntil;   // 上次轻点武装窗口内 → 本次拖动是缩放
+        disarm();
+        drag = makeDrag(e.clientX, e.clientY, zoomPending);
         downAt = Date.now();
       } else if (pointers.size === 2) {
         drag = null;
-        downAt = 0;                      // 捏合后不再判定为轻点
+        downAt = 0;
+        disarm();
         const pts = [...pointers.values()];
         pinch = { dist: dist2(pts[0], pts[1]), zoom: toNum(this._map.getZoom()) || 16 };
       }
@@ -3097,14 +3133,10 @@ class AmapLocationCard extends HTMLElement {
       if (!drag) return;
       const dx = e.clientX - drag.x;
       const dy = e.clientY - drag.y;
-      // 首段位移判定方向：纵向占优→缩放，否则平移；一旦锁定本次拖动不再切换
-      if (!drag.axis && Math.hypot(dx, dy) >= AXIS_TH) {
-        drag.axis = Math.abs(dy) > Math.abs(dx) * 1.2 ? 'zoom' : 'pan';
-      }
-      if (!drag.axis) return;
-      if (!drag.moved) drag.moved = true;
+      if (!drag.moved && Math.hypot(dx, dy) < MOVE_TH) return;   // 未达阈值：仍可能是轻点
+      drag.moved = true;
       e.preventDefault();
-      if (drag.axis === 'zoom') {
+      if (drag.zoomPending) {
         this._zoomByDrag(drag.zoom, dy, drag.anchor);   // 浮点平滑，锚定按下点
       } else {
         try {
@@ -3132,11 +3164,13 @@ class AmapLocationCard extends HTMLElement {
           return;
         }
         if (drag) {
-          const axis = drag.axis;
+          const wasMoved = drag.moved;
+          const wasArmedDrag = drag.zoomPending;
           drag = null;
           const dt = Date.now() - downAt;
-          if (!axis && downAt && dt < 600) {
-            this._amapTap(e.clientX, e.clientY);   // 轻点：命中标记开弹窗 / 点空白关弹窗
+          if (!wasMoved && downAt && dt < 600) {
+            const hitPin = this._amapTap(e.clientX, e.clientY);   // 轻点：命中标记开弹窗 / 点空白关弹窗
+            if (!hitPin) armZoom();   // 点空白轻点 → 武装下一次拖动为缩放（无工具栏，仅光标提示）
           } else {
             this._userPannedAt = Date.now();
             this._onViewportChanged();            // 平移/缩放结束 → 自动半径重算
@@ -3146,7 +3180,7 @@ class AmapLocationCard extends HTMLElement {
       } else if (pointers.size === 1) {
         pinch = null;
         const p = [...pointers.values()][0];
-        drag = makeDrag(p.x, p.y);                // 剩一根手指：重新开始方向判定
+        drag = makeDrag(p.x, p.y, false);          // 剩一根手指：重新判定，不继承缩放预备
       }
     };
     layer.addEventListener('pointerup', endPointer);
@@ -4736,6 +4770,9 @@ ha-card { overflow:hidden; }
 /* 手势接管层：拖拽 / 捏合 / 滚轮 / 轻点都在这里发生（JSAPI 2.0 自身管线在 Shadow DOM 下失效） */
 .alc-gesture { position:absolute; inset:0; z-index:10; cursor:grab; }
 .alc-gesture:active { cursor:grabbing; }
+/* 轻点后进入「缩放预备」：仅光标提示，无工具栏/提示条。此时拖动=缩放 */
+.alc-gesture.alc-armed { cursor:ns-resize; }
+.alc-fallback-map.alc-armed { cursor:ns-resize; }
 
 /* 地图右下角控件列：回到定位 → + → − → 列表（两种底图共用。
    高德自带 ToolBar 在 Shadow DOM 下不可点，所以这里全自绘） */
