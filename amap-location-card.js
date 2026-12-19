@@ -16,7 +16,7 @@
  *   · iPhone Safari：touch-action 手势治理、固定 px 高度、WebGL 探测、点击兜底
  * ============================================================================= */
 
-const ALC_VERSION = '1.6.0';
+const ALC_VERSION = '1.7.0';
 const ALC_CARD_TAG = 'amap-scout';
 const ALC_EDITOR_TAG = 'amap-scout-editor';
 
@@ -350,6 +350,26 @@ const metersPerPixel = (lat, z) => (156543.03392 * Math.cos(clamp(lat, -85, 85) 
 
 function fireEvent(node, type, detail) {
   node.dispatchEvent(new CustomEvent(type, { detail, bubbles: true, composed: true }));
+}
+
+/**
+ * 双击检测器：按 pointerup 的时间间隔与指针数区分
+ *   · 单指双击（两次单指轻点间隔 <320ms）→ 'in' 放大
+ *   · 双指双击（两次双指轻点间隔 <320ms）→ 'out' 缩小（对齐标准地图手势）
+ * 不依赖 HTML dblclick 事件，两套底图可共用、行为一致。
+ * 调用 onTap(count) 上报一次「轻点」（count=本次同时按下的指针数），返回 'in'/'out'/null。
+ */
+class DoubleTapDetector {
+  constructor() { this.lastAt = 0; this.lastCount = 0; }
+  onTap(count) {
+    const now = Date.now();
+    const kind = count >= 2 ? 2 : 1;
+    const hit = (now - this.lastAt < 320) && this.lastCount === kind;
+    this.lastAt = hit ? 0 : now;          // 命中后清零，避免三连点重复触发
+    this.lastCount = hit ? 0 : kind;
+    return hit ? (kind === 2 ? 'out' : 'in') : null;
+  }
+  reset() { this.lastAt = 0; this.lastCount = 0; }
 }
 
 /* =============================================================================
@@ -1237,6 +1257,7 @@ class CanvasFallbackMap {
     this.dark = !!opts.dark;
     this._tileCache = new Map();
     this._tileRaf = null;
+    this._dblTap = new DoubleTapDetector();   // 双击放大 / 双指双击缩小
     this.markers = [];
     this.onMarkerClick = opts.onMarkerClick || (() => {});
     this.onBlankTap = opts.onBlankTap || (() => {});
@@ -1339,7 +1360,7 @@ class CanvasFallbackMap {
         drag = null;
         disarm();
         const pts = [...this._pointers.values()];
-        pinch = { dist: Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y), zoom: this.zoom };
+        pinch = { dist: Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y), zoom: this.zoom, changed: false };
       }
       try { h.setPointerCapture(e.pointerId); } catch (err) { /* ignore */ }
     });
@@ -1351,9 +1372,10 @@ class CanvasFallbackMap {
       if (this._pointers.size >= 2 && pinch) {
         const pts = [...this._pointers.values()];
         const d = Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y);
-        if (pinch.dist > 0 && d > 0) {
+        if (pinch.dist > 0 && d > 0 && Math.abs(d - pinch.dist) > 4) {
           const z = clamp(pinch.zoom + Math.log2(d / pinch.dist), 3, 19);   // 浮点连续
           this.setZoom(z, true, true);   // quiet：捏合中不逐帧重检索
+          pinch.changed = true;
           drag = null;
         }
         return;
@@ -1380,7 +1402,14 @@ class CanvasFallbackMap {
 
     const endPointer = (e) => {
       const wasDrag = drag;
+      const wasPinch = pinch;
+      const before = this._pointers.size;
       this._pointers.delete(e.pointerId);
+      if (before === 2 && wasPinch && !wasPinch.changed && this._pointers.size === 1) {
+        // 双指轻点（两指按下、未捏合、快速抬起）→ 上报双击检测器（可能触发缩小）
+        const hit = this._dblTap.onTap(2);
+        if (hit === 'out') this.setZoom(clamp(this.zoom - 1, 3, 19), false);
+      }
       if (this._pointers.size < 2) pinch = null;
       if (this._pointers.size === 0) {
         if (wasDrag && wasDrag.moved) {
@@ -1416,6 +1445,12 @@ class CanvasFallbackMap {
       if (!d) return;
       if (Math.hypot(e.clientX - d.x, e.clientY - d.y) > MOVE_TH) return;   // 拖过就不算轻点
       if (e.target.closest && e.target.closest('.alc-fm-marker, .alc-fm-controls, .alc-fm-popup')) return;
+      const hit = this._dblTap.onTap(1);   // 单指双击 → 放大
+      if (hit === 'in') {
+        this.setZoom(clamp(this.zoom + 1, 3, 19), false);
+        disarm();   // 双击放大后不再武装拖动缩放，避免连续轻点叠加状态
+        return;
+      }
       this.closePopup();
       this.onBlankTap();
       armZoom();   // 点一下 → 接下来 700ms 内的拖动是缩放
@@ -3062,9 +3097,10 @@ class AmapLocationCard extends HTMLElement {
     const layer = this._els.gesture;
     if (!layer || this._gesturesBound) return;
     this._gesturesBound = true;
+    if (!this._dblTap) this._dblTap = new DoubleTapDetector();   // 双击放大 / 双指双击缩小
     const pointers = new Map();
     let drag = null;       // 单指起点：{x, y, center, zoom, anchor, zoomPending, moved}
-    let pinch = null;      // {dist, zoom} 捏合起点
+    let pinch = null;      // {dist, zoom, changed} 捏合起点
     let downAt = 0;
     const MOVE_TH = 6;     // 超过 6px 才算拖动，否则视为轻点
     const ARM_MS = 700;    // 轻点后多久内再次按下算「缩放预备」
@@ -3107,7 +3143,7 @@ class AmapLocationCard extends HTMLElement {
         downAt = 0;
         disarm();
         const pts = [...pointers.values()];
-        pinch = { dist: dist2(pts[0], pts[1]), zoom: toNum(this._map.getZoom()) || 16 };
+        pinch = { dist: dist2(pts[0], pts[1]), zoom: toNum(this._map.getZoom()) || 16, changed: false };
       }
       e.preventDefault();
     });
@@ -3118,7 +3154,7 @@ class AmapLocationCard extends HTMLElement {
       if (pointers.size >= 2 && pinch) {
         const pts = [...pointers.values()];
         const d = dist2(pts[0], pts[1]);
-        if (pinch.dist > 0 && d > 0) {
+        if (pinch.dist > 0 && d > 0 && Math.abs(d - pinch.dist) > 4) {
           const z = clamp(pinch.zoom + Math.log2(d / pinch.dist), 3, 19);   // 浮点连续
           // 锚定在双指中点缩放：手指按住的地理位置在缩放前后不动。
           const wrap = this._els.mapWrap.getBoundingClientRect();
@@ -3127,6 +3163,7 @@ class AmapLocationCard extends HTMLElement {
             y: (pts[0].y + pts[1].y) / 2 - wrap.top,
           };
           this._amapZoomAround(mid, z);
+          pinch.changed = true;
         }
         return;
       }
@@ -3165,12 +3202,21 @@ class AmapLocationCard extends HTMLElement {
         }
         if (drag) {
           const wasMoved = drag.moved;
-          const wasArmedDrag = drag.zoomPending;
           drag = null;
           const dt = Date.now() - downAt;
           if (!wasMoved && downAt && dt < 600) {
             const hitPin = this._amapTap(e.clientX, e.clientY);   // 轻点：命中标记开弹窗 / 点空白关弹窗
-            if (!hitPin) armZoom();   // 点空白轻点 → 武装下一次拖动为缩放（无工具栏，仅光标提示）
+            if (!hitPin) {
+              const hit = this._dblTap.onTap(1);   // 单指双击 → 放大
+              if (hit === 'in') {
+                this._amapZoomAround({ x: e.clientX - this._els.mapWrap.getBoundingClientRect().left,
+                  y: e.clientY - this._els.mapWrap.getBoundingClientRect().top },
+                  clamp((toNum(this._map.getZoom()) || 16) + 1, 3, 19));
+                disarm();
+              } else {
+                armZoom();   // 点空白轻点 → 武装下一次拖动为缩放（无工具栏，仅光标提示）
+              }
+            }
           } else {
             this._userPannedAt = Date.now();
             this._onViewportChanged();            // 平移/缩放结束 → 自动半径重算
@@ -3178,6 +3224,14 @@ class AmapLocationCard extends HTMLElement {
           downAt = 0;
         }
       } else if (pointers.size === 1) {
+        // 双指抬起第一根：若整段没真正捏合 → 视为双指轻点（可能触发缩小）
+        if (pinch && !pinch.changed) {
+          const hit = this._dblTap.onTap(2);
+          if (hit === 'out') {
+            this._amapZoomAround({ x: this._els.mapWrap.clientWidth / 2, y: this._els.mapWrap.clientHeight / 2 },
+              clamp((toNum(this._map.getZoom()) || 16) - 1, 3, 19));
+          }
+        }
         pinch = null;
         const p = [...pointers.values()][0];
         drag = makeDrag(p.x, p.y, false);          // 剩一根手指：重新判定，不继承缩放预备
@@ -3196,11 +3250,8 @@ class AmapLocationCard extends HTMLElement {
       this._userPannedAt = Date.now();
     }, { passive: false });
 
-    layer.addEventListener('dblclick', (e) => {
-      if (!this._map || this._mapMode !== 'amap') return;
-      e.preventDefault();
-      this._map.setZoom(clamp((toNum(this._map.getZoom()) || 16) + 1, 3, 19), true);
-    });
+    // 双击放大走上面 endPointer 里的 DoubleTapDetector（单指双击放大 / 双指双击缩小），
+    // 不再用原生 dblclick —— 否则和自定义检测重复触发，一次双击放大两级。
   }
 
   /**
