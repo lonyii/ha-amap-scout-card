@@ -16,7 +16,7 @@
  *   · iPhone Safari：touch-action 手势治理、固定 px 高度、WebGL 探测、点击兜底
  * ============================================================================= */
 
-const ALC_VERSION = '1.2.2';
+const ALC_VERSION = '1.3.0';
 const ALC_CARD_TAG = 'amap-scout';
 const ALC_EDITOR_TAG = 'amap-scout-editor';
 
@@ -1217,6 +1217,7 @@ class CanvasFallbackMap {
     this.onBlankTap = opts.onBlankTap || (() => {});
     this.onViewChange = opts.onViewChange || (() => {});
     this.onZoom = opts.onZoom || (() => {});
+    this.onZoomModeToggle = opts.onZoomModeToggle || (() => {});   // 点空白切换缩放模式（卡片层处理）
     // 卡片已经在地图右下角放了统一控件列（回到定位 / + / − / 列表），
     // 默认不再重复创建简化视图自带的一套按钮。
     this.showControls = opts.controls !== false;
@@ -1288,6 +1289,9 @@ class CanvasFallbackMap {
         this._dragging = true;
         this._startCenter = this.center.slice();
         this._startPos = { x: e.clientX, y: e.clientY };
+        if (this._zoomMode) {
+          this._zoomDragStart = { y: e.clientY, zoom: this.zoom };
+        }
       } else if (this._pointers.size === 2) {
         this._dragging = false;
         this._pinchDist = this._pointerDistance();
@@ -1308,6 +1312,14 @@ class CanvasFallbackMap {
             this._pinchDist = d;
           }
         }
+        return;
+      }
+      // 缩放模式：单指纵向拖动改缩放（简化视图按中心缩放），不做平移
+      if (this._zoomMode && this._zoomDragStart && this._pointers.size === 1) {
+        const dy = e.clientY - this._zoomDragStart.y;
+        if (Math.abs(dy) > 3) e.preventDefault();
+        const z = clamp(Math.round(this._zoomDragStart.zoom - dy / 60), 3, 19);  // 上滑放大
+        if (z !== this.zoom) this.setZoom(z, true, true);
         return;
       }
       if (!this._dragging) return;
@@ -1349,9 +1361,14 @@ class CanvasFallbackMap {
       down = null;
       if (!d) return;
       if (Math.hypot(e.clientX - d.x, e.clientY - d.y) > 8) return;   // 拖过就不算轻点
-      if (e.target.closest && e.target.closest('.alc-fm-marker, .alc-fm-controls, .alc-fm-popup')) return;
+      if (e.target.closest && e.target.closest('.alc-fm-marker, .alc-fm-controls, .alc-fm-popup')) {
+        if (this._zoomMode) { this._zoomMode = false; this.onZoomModeToggle(false); }  // 点标记退出缩放模式
+        return;
+      }
       this.closePopup();
       this.onBlankTap();
+      this._zoomMode = !this._zoomMode;   // 点空白切换缩放模式
+      this.onZoomModeToggle(this._zoomMode);
     });
   }
 
@@ -2055,6 +2072,7 @@ class AmapLocationCard extends HTMLElement {
         <div class="alc-map-wrap"${wrapStyle}>
           <div class="alc-map" id="alc-map"></div>
           <div class="alc-gesture" id="alc-gesture"></div>
+          <div class="alc-zoom-hint" id="alc-zoom-hint">上下拖动缩放 · 再点一下退出</div>
           <div class="alc-ctrl" id="alc-ctrl">
             <button type="button" class="alc-fm-btn" data-act="recenter" aria-label="回到定位" title="回到定位">◎</button>
             <button type="button" class="alc-fm-btn" data-act="zoom-in" aria-label="放大" title="放大">+</button>
@@ -2100,6 +2118,7 @@ class AmapLocationCard extends HTMLElement {
       listBody: this._shadow.querySelector('#alc-list-body'),
       listTotal: this._shadow.querySelector('#alc-list-total'),
       gesture: this._shadow.querySelector('#alc-gesture'),
+      zoomHint: this._shadow.querySelector('#alc-zoom-hint'),
       amapPop: this._shadow.querySelector('#alc-amap-pop'),
     };
     // 地图容器（高德 Map 与简化视图共用同一节点）
@@ -2968,6 +2987,27 @@ class AmapLocationCard extends HTMLElement {
       .forEach((b) => { b.hidden = !on; });
   }
 
+  /* ------------------------------- 点按进入的缩放模式（两种地图共用） */
+
+  /** 切换“缩放模式”：开启后单指上下拖动改缩放、横向拖动仍平移；再点一下退出 */
+  _setZoomMode(on) {
+    this._zoomMode = !!on;
+    if (this._fbMap) this._fbMap._zoomMode = this._zoomMode;   // 同步到简化视图
+    const g = this._els && this._els.gesture;
+    const hint = this._els && this._els.zoomHint;
+    if (g) g.classList.toggle('alc-zoom-mode', this._zoomMode);
+    if (hint) hint.classList.toggle('show', this._zoomMode);
+    // 退出时确保动画/状态复位
+    if (!this._zoomMode) this._zoomDragStart = null;
+  }
+
+  /** 缩放模式下按纵向总位移改缩放：每 60px 一级，基于起始 zoom 计算，锚定在按下点 */
+  _zoomByDrag(startZoom, totalDy, anchor) {
+    const z = clamp(Math.round(startZoom - totalDy / 60), 3, 19);  // 上滑(dy<0)放大
+    if (this._mapMode === 'amap') this._amapZoomAround(anchor, z);
+    else if (this._fbMap) this._fbMap.setZoom(z, true, true);
+  }
+
   /* ------------------------------- 高德底图手势接管（拖拽 / 缩放 / 点选） */
 
   /**
@@ -2997,6 +3037,17 @@ class AmapLocationCard extends HTMLElement {
         pan = { x: e.clientX, y: e.clientY, center: this._map.getCenter() };
         downAt = Date.now();
         movedFar = false;
+        // 缩放模式：记录起始 zoom 与按下点（锚点）
+        if (this._zoomMode) {
+          this._zoomDragStart = {
+            y: e.clientY,
+            zoom: toNum(this._map.getZoom()) || 16,
+            anchor: (() => {
+              const wrap = this._els.mapWrap.getBoundingClientRect();
+              return { x: e.clientX - wrap.left, y: e.clientY - wrap.top };
+            })(),
+          };
+        }
       } else if (pointers.size === 2) {
         pan = null;
         downAt = 0;                      // 捉合后不再判定为轻点
@@ -3024,6 +3075,15 @@ class AmapLocationCard extends HTMLElement {
           };
           this._amapZoomAround(mid, z);
         }
+        return;
+      }
+      // 缩放模式：单指纵向拖动改缩放（锚定按下点），不做平移
+      if (this._zoomMode && this._zoomDragStart && pointers.size === 1) {
+        const dy = e.clientY - this._zoomDragStart.y;
+        if (Math.abs(dy) > 3) movedFar = true;
+        e.preventDefault();
+        this._zoomByDrag(this._zoomDragStart.zoom, dy, this._zoomDragStart.anchor);
+        this._userPannedAt = Date.now();
         return;
       }
       if (!pan) return;
@@ -3056,7 +3116,11 @@ class AmapLocationCard extends HTMLElement {
         if (pan) {
           pan = null;
           const dt = Date.now() - downAt;
-          if (!movedFar && downAt && dt < 600) this._amapTap(e.clientX, e.clientY);
+          if (!movedFar && downAt && dt < 600) {
+            const hitPin = this._amapTap(e.clientX, e.clientY);
+            // 点空白：切换缩放模式（点标记已在 _amapTap 里退出）
+            if (!hitPin) this._setZoomMode(!this._zoomMode);
+          }
           else {
             this._userPannedAt = Date.now();
             this._onViewportChanged();    // 平移结束 → 自动半径重算
@@ -3140,8 +3204,13 @@ class AmapLocationCard extends HTMLElement {
       const hit = Math.max(18, (toNum(p.size) || 34) / 2 + 6);
       if (d <= hit && d < bestD) { best = p; bestD = d; }
     });
-    if (best) this._onPinClick(best);
-    else this._closeAmapPopup();   // 点空白收弹窗（对齐高德 closeWhenClickMap）
+    if (best) {
+      this._onPinClick(best);
+      if (this._zoomMode) this._setZoomMode(false);   // 点标记开弹窗时退出缩放模式
+      return true;
+    }
+    this._closeAmapPopup();   // 点空白收弹窗（对齐高德 closeWhenClickMap）
+    return false;
   }
 
   /** 高德底图分支的自绘弹窗（InfoWindow 在 Shadow DOM 下收不到点击，弃用） */
@@ -3239,6 +3308,7 @@ class AmapLocationCard extends HTMLElement {
       onBlankTap: () => this._closeAmapPopup(),
       onViewChange: () => { this._userPannedAt = Date.now(); this._renderStatus(); this._onViewportChanged(); },
       onZoom: () => this._onViewportChanged(),
+      onZoomModeToggle: (on) => this._setZoomMode(on),
     });
     this._fbMap._recenterRequest = () => this._recenter();
     this._renderPins();
@@ -4652,6 +4722,13 @@ ha-card { overflow:hidden; }
 /* 手势接管层：拖拽 / 捏合 / 滚轮 / 轻点都在这里发生（JSAPI 2.0 自身管线在 Shadow DOM 下失效） */
 .alc-gesture { position:absolute; inset:0; z-index:10; cursor:grab; }
 .alc-gesture:active { cursor:grabbing; }
+/* 点按进入的缩放模式：上下拖动改缩放，光标变 ns-resize */
+.alc-gesture.alc-zoom-mode { cursor:ns-resize; }
+.alc-zoom-hint { position:absolute; left:50%; top:10px; transform:translateX(-50%); z-index:22;
+  padding:5px 12px; border-radius:999px; font-size:12px; line-height:1.2; white-space:nowrap;
+  background:rgba(18,22,30,.82); color:#fff; box-shadow:0 2px 8px rgba(0,0,0,.28);
+  pointer-events:none; opacity:0; transition:opacity .18s ease; }
+.alc-zoom-hint.show { opacity:1; }
 
 /* 地图右下角控件列：回到定位 → + → − → 列表（两种底图共用。
    高德自带 ToolBar 在 Shadow DOM 下不可点，所以这里全自绘） */
