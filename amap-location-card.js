@@ -16,7 +16,7 @@
  *   · iPhone Safari：touch-action 手势治理、固定 px 高度、WebGL 探测、点击兜底
  * ============================================================================= */
 
-const ALC_VERSION = '1.3.0';
+const ALC_VERSION = '1.4.0';
 const ALC_CARD_TAG = 'amap-scout';
 const ALC_EDITOR_TAG = 'amap-scout-editor';
 
@@ -133,6 +133,7 @@ const ALC_DEFAULTS = {
   coord_cache_ttl: 300,           // 坐标转换缓存（秒）
   poi_cache_ttl: 300,             // 周边检索缓存（秒）
   api_min_interval: 400,          // 两次高德请求最小间隔（毫秒）
+  api_timeout: 10,                // 单次高德请求超时（秒），防挂起卡死串行队列
   refresh_interval: 60,           // 实体移动时的最小刷新间隔（秒）
   show_debug: false,
 };
@@ -890,12 +891,13 @@ class AmapWebApi {
     this.poiCache = new TtlCache(200);
     this.coordTtl = opts.coordTtl || 300;
     this.poiTtl = opts.poiTtl || 300;
+    this.requestTimeout = clamp(toNum(opts.requestTimeout) || 10000, 1000, 60000);
     this.debug = !!opts.debug;
     this.stats = { request: 0, cacheHit: 0, error: 0 };
     this._pending = new Map();
   }
 
-  configure({ key, minInterval, coordTtl, poiTtl, debug }) {
+  configure({ key, minInterval, coordTtl, poiTtl, requestTimeout, debug }) {
     if (key !== undefined && key !== this.key) {
       this.key = String(key || '').trim();
       this._pending.clear();
@@ -903,6 +905,7 @@ class AmapWebApi {
     if (minInterval !== undefined) this.limiter.setMinInterval(minInterval);
     if (coordTtl !== undefined) this.coordTtl = coordTtl;
     if (poiTtl !== undefined) this.poiTtl = poiTtl;
+    if (requestTimeout !== undefined) this.requestTimeout = clamp(toNum(requestTimeout) || 10000, 1000, 60000);
     if (debug !== undefined) this.debug = !!debug;
   }
 
@@ -920,13 +923,35 @@ class AmapWebApi {
     this.stats.request++;
     this._log('→', url.pathname + url.search.replace(this.key, '***'));
 
-    const res = await fetch(url.toString(), {
-      method: 'GET',
-      mode: 'cors',
-      credentials: 'omit',
-      cache: 'no-store',
-      referrerPolicy: 'no-referrer',
-    });
+    // 请求超时保护：高德偶发挂起（弱网 / App 内嵌 WKWebView）会让 fetch 永久 pending，
+    // 而串行节流器 _chain 要等它 settle 才放行下一个 —— 一个挂起请求会卡死后续所有检索
+    // （表现为「地图活了但周边点位再也不刷新」）。这里用 AbortController 限时中断，
+    // 超时按网络错误抛出，走既有降级/重试路径，不阻塞队列。
+    const timeoutMs = this.requestTimeout || 10000;
+    let ctrl = null;
+    let timer = null;
+    if (typeof AbortController === 'function') {
+      ctrl = new AbortController();
+      timer = setTimeout(() => { try { ctrl.abort(); } catch (e) { /* ignore */ } }, timeoutMs);
+    }
+    let res;
+    try {
+      res = await fetch(url.toString(), {
+        method: 'GET',
+        mode: 'cors',
+        credentials: 'omit',
+        cache: 'no-store',
+        referrerPolicy: 'no-referrer',
+        signal: ctrl ? ctrl.signal : undefined,
+      });
+    } catch (e) {
+      this.stats.error++;
+      const aborted = e && e.name === 'AbortError';
+      throw new AmapError(aborted ? 'TIMEOUT' : 'NETWORK',
+        aborted ? `高德接口请求超时（${Math.round(timeoutMs / 1000)} 秒）` : '高德接口网络异常');
+    } finally {
+      if (timer !== null) clearTimeout(timer);
+    }
     if (!res.ok) {
       this.stats.error++;
       throw new AmapError(`HTTP_${res.status}`, `高德接口网络异常（HTTP ${res.status}）`);
@@ -1291,6 +1316,7 @@ class CanvasFallbackMap {
         this._startPos = { x: e.clientX, y: e.clientY };
         if (this._zoomMode) {
           this._zoomDragStart = { y: e.clientY, zoom: this.zoom };
+          this._zoomDragged = false;
         }
       } else if (this._pointers.size === 2) {
         this._dragging = false;
@@ -1319,7 +1345,11 @@ class CanvasFallbackMap {
         const dy = e.clientY - this._zoomDragStart.y;
         if (Math.abs(dy) > 3) e.preventDefault();
         const z = clamp(Math.round(this._zoomDragStart.zoom - dy / 60), 3, 19);  // 上滑放大
-        if (z !== this.zoom) this.setZoom(z, true, true);
+        if (z !== this.zoom) {
+          this.setZoom(z, true, true);   // quiet：拖动中不逐帧重检索
+          this._zoomDragged = true;      // 但要记下"确实缩放过"，抬手时补一次视野回调
+          if (this.onZoomLevel) this.onZoomLevel(z);
+        }
         return;
       }
       if (!this._dragging) return;
@@ -1339,7 +1369,15 @@ class CanvasFallbackMap {
     const endPointer = (e) => {
       this._pointers.delete(e.pointerId);
       if (this._pointers.size < 2) this._pinchDist = 0;
-      if (this._pointers.size === 0) this._dragging = false;
+      if (this._pointers.size === 0) {
+        this._dragging = false;
+        // 缩放模式抬手：补一次视野回调，让 auto 半径重算 / POI 重检索（对齐高德底图）
+        if (this._zoomDragged) {
+          this._zoomDragged = false;
+          this.onViewChange(this.center, this.zoom);
+          this.onZoom(this.zoom, this.viewportRadius());
+        }
+      }
     };
     h.addEventListener('pointerup', endPointer);
     h.addEventListener('pointercancel', endPointer);
@@ -1710,11 +1748,28 @@ class CanvasFallbackMap {
 
 const ALC_API_REGISTRY = new Map();
 
+/* 当前处于点按缩放模式的卡片实例（全局唯一）：Esc 退出只作用于它，避免多张地图同时响应。
+   惰性注册一次 document 级 keydown —— 卡片在 Shadow DOM 内，焦点不一定落在卡片上，
+   监听 document 才能让「点了地图后按 Esc」稳定生效。 */
+let ALC_ZOOM_ACTIVE = null;
+let ALC_ESC_BOUND = false;
+function _bindZoomEsc() {
+  if (ALC_ESC_BOUND || typeof document === 'undefined') return;
+  ALC_ESC_BOUND = true;
+  document.addEventListener('keydown', (e) => {
+    if (e.key !== 'Escape' && e.key !== 'Esc') return;
+    if (ALC_ZOOM_ACTIVE && ALC_ZOOM_ACTIVE._zoomMode) {
+      e.preventDefault();
+      ALC_ZOOM_ACTIVE._setZoomMode(false);
+    }
+  });
+}
+
 function getSharedApi(key, opts = {}) {
   const k = String(key || '').trim() || '__no_key__';
   let api = ALC_API_REGISTRY.get(k);
   if (!api) {
-    api = new AmapWebApi({ minInterval: opts.minInterval, coordTtl: opts.coordTtl, poiTtl: opts.poiTtl, debug: opts.debug });
+    api = new AmapWebApi({ minInterval: opts.minInterval, coordTtl: opts.coordTtl, poiTtl: opts.poiTtl, requestTimeout: opts.requestTimeout, debug: opts.debug });
     ALC_API_REGISTRY.set(k, api);
   }
   api.configure({
@@ -1722,6 +1777,7 @@ function getSharedApi(key, opts = {}) {
     minInterval: opts.minInterval,
     coordTtl: opts.coordTtl,
     poiTtl: opts.poiTtl,
+    requestTimeout: opts.requestTimeout,
     debug: opts.debug,
   });
   return api;
@@ -1834,6 +1890,7 @@ class AmapLocationCard extends HTMLElement {
     cfg.coord_cache_ttl = clamp(toNum(cfg.coord_cache_ttl) || 300, 0, 86400);
     cfg.poi_cache_ttl = clamp(toNum(cfg.poi_cache_ttl) || 300, 0, 86400);
     cfg.api_min_interval = clamp(toNum(cfg.api_min_interval) || 400, 0, 5000);
+    cfg.api_timeout = clamp(toNum(cfg.api_timeout) || 10, 1, 60);
     cfg.refresh_interval = clamp(toNum(cfg.refresh_interval) || 60, 0, 3600);
     if (cfg.view_mode !== 'locked') cfg.view_mode = 'follow';
     if (cfg.gesture !== 'scroll') cfg.gesture = 'map';
@@ -1863,6 +1920,7 @@ class AmapLocationCard extends HTMLElement {
       minInterval: cfg.api_min_interval,
       coordTtl: cfg.coord_cache_ttl,
       poiTtl: cfg.poi_cache_ttl,
+      requestTimeout: cfg.api_timeout * 1000,
       debug: cfg.show_debug,
     });
 
@@ -2072,7 +2130,7 @@ class AmapLocationCard extends HTMLElement {
         <div class="alc-map-wrap"${wrapStyle}>
           <div class="alc-map" id="alc-map"></div>
           <div class="alc-gesture" id="alc-gesture"></div>
-          <div class="alc-zoom-hint" id="alc-zoom-hint">上下拖动缩放 · 再点一下退出</div>
+          <div class="alc-zoom-hint" id="alc-zoom-hint"><span class="alc-zoom-hint-text">上下拖动缩放 · 第 <b id="alc-zoom-level">16</b> 级</span><button type="button" class="alc-zoom-hint-exit" data-act="exit-zoom" aria-label="退出缩放模式" title="退出缩放模式（Esc）">退出</button></div>
           <div class="alc-ctrl" id="alc-ctrl">
             <button type="button" class="alc-fm-btn" data-act="recenter" aria-label="回到定位" title="回到定位">◎</button>
             <button type="button" class="alc-fm-btn" data-act="zoom-in" aria-label="放大" title="放大">+</button>
@@ -2119,6 +2177,7 @@ class AmapLocationCard extends HTMLElement {
       listTotal: this._shadow.querySelector('#alc-list-total'),
       gesture: this._shadow.querySelector('#alc-gesture'),
       zoomHint: this._shadow.querySelector('#alc-zoom-hint'),
+      zoomLevel: this._shadow.querySelector('#alc-zoom-level'),
       amapPop: this._shadow.querySelector('#alc-amap-pop'),
     };
     // 地图容器（高德 Map 与简化视图共用同一节点）
@@ -2992,13 +3051,29 @@ class AmapLocationCard extends HTMLElement {
   /** 切换“缩放模式”：开启后单指上下拖动改缩放、横向拖动仍平移；再点一下退出 */
   _setZoomMode(on) {
     this._zoomMode = !!on;
+    if (this._zoomMode) { ALC_ZOOM_ACTIVE = this; _bindZoomEsc(); }
+    else if (ALC_ZOOM_ACTIVE === this) ALC_ZOOM_ACTIVE = null;
     if (this._fbMap) this._fbMap._zoomMode = this._zoomMode;   // 同步到简化视图
     const g = this._els && this._els.gesture;
     const hint = this._els && this._els.zoomHint;
     if (g) g.classList.toggle('alc-zoom-mode', this._zoomMode);
     if (hint) hint.classList.toggle('show', this._zoomMode);
+    if (this._zoomMode) this._updateZoomLevel();   // 进入时显示当前级别
     // 退出时确保动画/状态复位
-    if (!this._zoomMode) this._zoomDragStart = null;
+    if (!this._zoomMode) {
+      this._zoomDragStart = null;
+      if (this._fbMap) this._fbMap._zoomDragged = false;
+    }
+  }
+
+  /** 把当前缩放级别写进提示条（两种底图共用，拖动时实时刷新） */
+  _updateZoomLevel() {
+    const el = this._els && this._els.zoomLevel;
+    if (!el) return;
+    let z = null;
+    if (this._mapMode === 'amap' && this._map) z = toNum(this._map.getZoom());
+    else if (this._fbMap) z = toNum(this._fbMap.zoom);
+    if (z !== null) el.textContent = String(clamp(Math.round(z), 3, 19));
   }
 
   /** 缩放模式下按纵向总位移改缩放：每 60px 一级，基于起始 zoom 计算，锚定在按下点 */
@@ -3006,6 +3081,7 @@ class AmapLocationCard extends HTMLElement {
     const z = clamp(Math.round(startZoom - totalDy / 60), 3, 19);  // 上滑(dy<0)放大
     if (this._mapMode === 'amap') this._amapZoomAround(anchor, z);
     else if (this._fbMap) this._fbMap.setZoom(z, true, true);
+    this._updateZoomLevel();
   }
 
   /* ------------------------------- 高德底图手势接管（拖拽 / 缩放 / 点选） */
@@ -3309,6 +3385,10 @@ class AmapLocationCard extends HTMLElement {
       onViewChange: () => { this._userPannedAt = Date.now(); this._renderStatus(); this._onViewportChanged(); },
       onZoom: () => this._onViewportChanged(),
       onZoomModeToggle: (on) => this._setZoomMode(on),
+      onZoomLevel: (z) => {
+        const el = this._els && this._els.zoomLevel;
+        if (el) el.textContent = String(clamp(Math.round(z), 3, 19));
+      },
     });
     this._fbMap._recenterRequest = () => this._recenter();
     this._renderPins();
@@ -3348,6 +3428,9 @@ class AmapLocationCard extends HTMLElement {
   }
 
   _teardownMap() {
+    // 重建地图时复位缩放模式：否则旧手势层的 ns-resize 光标 / hint 会残留到新底图，
+    // 而新底图的 _zoomDragStart 还没建立，出现"显示缩放模式却拖不动"的错位状态
+    if (this._zoomMode) this._setZoomMode(false);
     clearTimeout(this._mapTimeout);
     clearTimeout(this._mapTimeout2);
     clearTimeout(this._glTimer);
@@ -3372,6 +3455,7 @@ class AmapLocationCard extends HTMLElement {
 
   _teardownAll() {
     this._teardownMap();
+    if (ALC_ZOOM_ACTIVE === this) ALC_ZOOM_ACTIVE = null;
     clearTimeout(this._trailing);
     clearTimeout(this._mapTimeout);
     clearTimeout(this._listResizeTimer);
@@ -3963,6 +4047,11 @@ class AmapLocationCard extends HTMLElement {
       return;
     }
 
+    if (toolbarAct === 'exit-zoom') { e.preventDefault(); this._setZoomMode(false); return; }
+
+    // 用户改用工具栏按钮 = 退出点按缩放模式，回到常规交互，避免两种缩放入口状态打架
+    if (toolbarAct && this._zoomMode) this._setZoomMode(false);
+
     if (toolbarAct === 'zoom-in' || toolbarAct === 'zoom-out') {
       const dz = toolbarAct === 'zoom-in' ? 1 : -1;
       if (this._map && this._mapMode === 'amap') {
@@ -4345,6 +4434,7 @@ const ALC_EDITOR_SECTIONS = [
       { key: 'coord_cache_ttl', label: '坐标转换缓存（秒）', type: 'number', min: 0, max: 86400, hint: '同一坐标在该时长内不重复请求转换接口，默认 300（5 分钟）' },
       { key: 'poi_cache_ttl', label: '周边检索缓存（秒）', type: 'number', min: 0, max: 86400, hint: '默认 300' },
       { key: 'api_min_interval', label: '请求最小间隔（毫秒）', type: 'number', min: 0, max: 5000, hint: '节流防抖，避免触发高德 QPS 限流，默认 400' },
+      { key: 'api_timeout', label: '请求超时（秒）', type: 'number', min: 1, max: 60, hint: '单次请求超时后自动中断重试，防止弱网卡住后续检索，默认 10' },
       { key: 'refresh_interval', label: '实体刷新最小间隔（秒）', type: 'number', min: 0, max: 3600, hint: '实体持续移动时，最少间隔多久重新转换坐标与检索，默认 60' },
       { key: 'gesture', label: '地图手势策略', type: 'select', options: [['map', '地图优先（推荐，防止 iOS 手势异常）'], ['scroll', '页面滚动优先']], hint: 'iOS Safari 上建议「地图优先」' },
       { key: 'force_webgl', label: '强制启用 WebGL（iOS App 出底图的关键）', type: 'boolean', hint: '高德 JSAPI 取 WebGL 上下文时带了 failIfMajorPerformanceCaveat，图形性能弱的环境（iOS App 的 WKWebView 最典型）会直接拿不到上下文 → 底图一片空白。默认开：在加载 JSAPI 脚本前置 window.forceWebGL = true。只有确认它导致画面异常时才关。' },
@@ -4725,10 +4815,19 @@ ha-card { overflow:hidden; }
 /* 点按进入的缩放模式：上下拖动改缩放，光标变 ns-resize */
 .alc-gesture.alc-zoom-mode { cursor:ns-resize; }
 .alc-zoom-hint { position:absolute; left:50%; top:10px; transform:translateX(-50%); z-index:22;
-  padding:5px 12px; border-radius:999px; font-size:12px; line-height:1.2; white-space:nowrap;
+  display:flex; align-items:center; gap:10px; padding:5px 6px 5px 12px; border-radius:999px;
+  font-size:12px; line-height:1.2; white-space:nowrap;
   background:rgba(18,22,30,.82); color:#fff; box-shadow:0 2px 8px rgba(0,0,0,.28);
   pointer-events:none; opacity:0; transition:opacity .18s ease; }
 .alc-zoom-hint.show { opacity:1; }
+/* 整条提示保持 pointer-events:none，只让"退出"按钮可点 —— 文字区域的手势穿透到地图，
+   否则用户按住提示条那段就没法上下拖动缩放了 */
+.alc-zoom-hint-text b { font-variant-numeric:tabular-nums; color:#7dd3fc; }
+.alc-zoom-hint-exit { pointer-events:auto; cursor:pointer; border:1px solid rgba(255,255,255,.28);
+  background:rgba(255,255,255,.12); color:#fff; font-size:11px; line-height:1;
+  padding:4px 9px; border-radius:999px; }
+.alc-zoom-hint-exit:hover { background:rgba(255,255,255,.22); }
+.alc-zoom-hint-exit:focus-visible { outline:2px solid #7dd3fc; outline-offset:1px; }
 
 /* 地图右下角控件列：回到定位 → + → − → 列表（两种底图共用。
    高德自带 ToolBar 在 Shadow DOM 下不可点，所以这里全自绘） */
