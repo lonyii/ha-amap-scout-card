@@ -16,7 +16,7 @@
  *   · iPhone Safari：touch-action 手势治理、固定 px 高度、WebGL 探测、点击兜底
  * ============================================================================= */
 
-const ALC_VERSION = '1.4.0';
+const ALC_VERSION = '1.5.0';
 const ALC_CARD_TAG = 'amap-scout';
 const ALC_EDITOR_TAG = 'amap-scout-editor';
 
@@ -1242,13 +1242,10 @@ class CanvasFallbackMap {
     this.onBlankTap = opts.onBlankTap || (() => {});
     this.onViewChange = opts.onViewChange || (() => {});
     this.onZoom = opts.onZoom || (() => {});
-    this.onZoomModeToggle = opts.onZoomModeToggle || (() => {});   // 点空白切换缩放模式（卡片层处理）
     // 卡片已经在地图右下角放了统一控件列（回到定位 / + / − / 列表），
     // 默认不再重复创建简化视图自带的一套按钮。
     this.showControls = opts.controls !== false;
     this._pointers = new Map();
-    this._pinchDist = 0;
-    this._dragging = false;
     this._popupHost = null;
     this._build();
   }
@@ -1306,21 +1303,24 @@ class CanvasFallbackMap {
   _bindGestures() {
     const h = this.host;
     h.style.touchAction = 'none';
+    const AXIS_TH = 6;   // 超过 6px 才判定方向，避免抖动
+    let drag = null;     // 单指起点：{x, y, center, zoom, axis, moved}
+    let pinch = null;    // {dist, zoom} 捏合起点
 
     h.addEventListener('pointerdown', (e) => {
       if (e.target.closest('.alc-fm-controls')) return;
       this._pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
       if (this._pointers.size === 1) {
-        this._dragging = true;
-        this._startCenter = this.center.slice();
-        this._startPos = { x: e.clientX, y: e.clientY };
-        if (this._zoomMode) {
-          this._zoomDragStart = { y: e.clientY, zoom: this.zoom };
-          this._zoomDragged = false;
-        }
+        drag = {
+          x: e.clientX, y: e.clientY,
+          center: this.center.slice(),
+          zoom: this.zoom,
+          axis: null, moved: false,
+        };
       } else if (this._pointers.size === 2) {
-        this._dragging = false;
-        this._pinchDist = this._pointerDistance();
+        drag = null;
+        const pts = [...this._pointers.values()];
+        pinch = { dist: Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y), zoom: this.zoom };
       }
       try { h.setPointerCapture(e.pointerId); } catch (err) { /* ignore */ }
     });
@@ -1329,54 +1329,54 @@ class CanvasFallbackMap {
       if (!this._pointers.has(e.pointerId)) return;
       this._pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
 
-      if (this._pointers.size >= 2) {
-        const d = this._pointerDistance();
-        if (this._pinchDist > 0 && d > 0) {
-          const delta = d / this._pinchDist;
-          if (delta > 1.2 || delta < 0.83) {
-            this.setZoom(this.zoom + (delta > 1 ? 1 : -1), false);
-            this._pinchDist = d;
-          }
+      if (this._pointers.size >= 2 && pinch) {
+        const pts = [...this._pointers.values()];
+        const d = Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y);
+        if (pinch.dist > 0 && d > 0) {
+          const z = clamp(pinch.zoom + Math.log2(d / pinch.dist), 3, 19);   // 浮点连续
+          this.setZoom(z, true, true);   // quiet：捏合中不逐帧重检索
+          drag = null;
         }
         return;
       }
-      // 缩放模式：单指纵向拖动改缩放（简化视图按中心缩放），不做平移
-      if (this._zoomMode && this._zoomDragStart && this._pointers.size === 1) {
-        const dy = e.clientY - this._zoomDragStart.y;
-        if (Math.abs(dy) > 3) e.preventDefault();
-        const z = clamp(Math.round(this._zoomDragStart.zoom - dy / 60), 3, 19);  // 上滑放大
-        if (z !== this.zoom) {
-          this.setZoom(z, true, true);   // quiet：拖动中不逐帧重检索
-          this._zoomDragged = true;      // 但要记下"确实缩放过"，抬手时补一次视野回调
-          if (this.onZoomLevel) this.onZoomLevel(z);
-        }
-        return;
+      if (!drag) return;
+      const dx = e.clientX - drag.x;
+      const dy = e.clientY - drag.y;
+      // 首段位移判定方向：纵向占优→缩放，否则平移；一旦锁定本次拖动不再切换
+      if (!drag.axis && Math.hypot(dx, dy) >= AXIS_TH) {
+        drag.axis = Math.abs(dy) > Math.abs(dx) * 1.2 ? 'zoom' : 'pan';
       }
-      if (!this._dragging) return;
-      const dx = e.clientX - this._startPos.x;
-      const dy = e.clientY - this._startPos.y;
-      if (Math.abs(dx) < 2 && Math.abs(dy) < 2) return;
+      if (!drag.axis) return;
+      drag.moved = true;
       e.preventDefault();
-      const mpp = metersPerPixel(this._startCenter[1], this.zoom);
-      const dLng = -(dx * mpp) / (111320 * Math.cos(clamp(this._startCenter[1], -85, 85) * Math.PI / 180));
-      const dLat = (dy * mpp) / 110540;
-      this.center = [this._startCenter[0] + dLng, this._startCenter[1] + dLat];
-      this._renderMarkers();
-      this._render();
-      this.onViewChange(this.center, this.zoom);
+      if (drag.axis === 'zoom') {
+        const z = clamp(drag.zoom - dy / 60, 3, 19);   // 浮点平滑，上滑放大
+        this.setZoom(z, true, true);                   // quiet：拖动中不逐帧重检索
+      } else {
+        const mpp = metersPerPixel(drag.center[1], this.zoom);
+        const dLng = -(dx * mpp) / (111320 * Math.cos(clamp(drag.center[1], -85, 85) * Math.PI / 180));
+        const dLat = (dy * mpp) / 110540;
+        this.center = [drag.center[0] + dLng, drag.center[1] + dLat];
+        this._renderMarkers();
+        this._render();
+        this.onViewChange(this.center, this.zoom);
+      }
     });
 
     const endPointer = (e) => {
       this._pointers.delete(e.pointerId);
-      if (this._pointers.size < 2) this._pinchDist = 0;
+      if (this._pointers.size < 2) pinch = null;
       if (this._pointers.size === 0) {
-        this._dragging = false;
-        // 缩放模式抬手：补一次视野回调，让 auto 半径重算 / POI 重检索（对齐高德底图）
-        if (this._zoomDragged) {
-          this._zoomDragged = false;
+        if (drag && drag.moved) {
+          // 平移/缩放抬手：补一次视野回调，让 auto 半径重算 / POI 重检索
           this.onViewChange(this.center, this.zoom);
           this.onZoom(this.zoom, this.viewportRadius());
         }
+        drag = null;
+      } else if (this._pointers.size === 1) {
+        // 剩一根手指：重新开始方向判定，避免接着上一根的状态跳变
+        const p = [...this._pointers.values()][0];
+        drag = { x: p.x, y: p.y, center: this.center.slice(), zoom: this.zoom, axis: null, moved: false };
       }
     };
     h.addEventListener('pointerup', endPointer);
@@ -1388,7 +1388,7 @@ class CanvasFallbackMap {
       this.setZoom(this.zoom + (e.deltaY < 0 ? 1 : -1), false);
     }, { passive: false });
 
-    // 轻点空白 → 关弹窗（与高德底图模式对齐；之前事件被卡片手势层挡着，点空白关不掉）
+    // 轻点空白 → 关弹窗（与高德底图模式对齐）
     let down = null;
     h.addEventListener('pointerdown', (e) => {
       down = (e.target.closest && e.target.closest('.alc-fm-marker, .alc-fm-controls, .alc-fm-popup'))
@@ -1399,14 +1399,9 @@ class CanvasFallbackMap {
       down = null;
       if (!d) return;
       if (Math.hypot(e.clientX - d.x, e.clientY - d.y) > 8) return;   // 拖过就不算轻点
-      if (e.target.closest && e.target.closest('.alc-fm-marker, .alc-fm-controls, .alc-fm-popup')) {
-        if (this._zoomMode) { this._zoomMode = false; this.onZoomModeToggle(false); }  // 点标记退出缩放模式
-        return;
-      }
+      if (e.target.closest && e.target.closest('.alc-fm-marker, .alc-fm-controls, .alc-fm-popup')) return;
       this.closePopup();
       this.onBlankTap();
-      this._zoomMode = !this._zoomMode;   // 点空白切换缩放模式
-      this.onZoomModeToggle(this._zoomMode);
     });
   }
 
@@ -1445,7 +1440,7 @@ class CanvasFallbackMap {
   }
 
   setZoom(z, silent = true, quiet = false) {
-    this.zoom = clamp(Math.round(z), 3, 19);
+    this.zoom = clamp(z, 3, 19);   // 保留小数 → 连续平滑缩放（瓦片/投影按浮点级别绘制）
     this._renderMarkers();
     this._render();
     if (!silent) this.onViewChange(this.center, this.zoom);
@@ -1747,23 +1742,6 @@ class CanvasFallbackMap {
  * ============================================================================= */
 
 const ALC_API_REGISTRY = new Map();
-
-/* 当前处于点按缩放模式的卡片实例（全局唯一）：Esc 退出只作用于它，避免多张地图同时响应。
-   惰性注册一次 document 级 keydown —— 卡片在 Shadow DOM 内，焦点不一定落在卡片上，
-   监听 document 才能让「点了地图后按 Esc」稳定生效。 */
-let ALC_ZOOM_ACTIVE = null;
-let ALC_ESC_BOUND = false;
-function _bindZoomEsc() {
-  if (ALC_ESC_BOUND || typeof document === 'undefined') return;
-  ALC_ESC_BOUND = true;
-  document.addEventListener('keydown', (e) => {
-    if (e.key !== 'Escape' && e.key !== 'Esc') return;
-    if (ALC_ZOOM_ACTIVE && ALC_ZOOM_ACTIVE._zoomMode) {
-      e.preventDefault();
-      ALC_ZOOM_ACTIVE._setZoomMode(false);
-    }
-  });
-}
 
 function getSharedApi(key, opts = {}) {
   const k = String(key || '').trim() || '__no_key__';
@@ -2130,7 +2108,6 @@ class AmapLocationCard extends HTMLElement {
         <div class="alc-map-wrap"${wrapStyle}>
           <div class="alc-map" id="alc-map"></div>
           <div class="alc-gesture" id="alc-gesture"></div>
-          <div class="alc-zoom-hint" id="alc-zoom-hint"><span class="alc-zoom-hint-text">上下拖动缩放 · 第 <b id="alc-zoom-level">16</b> 级</span><button type="button" class="alc-zoom-hint-exit" data-act="exit-zoom" aria-label="退出缩放模式" title="退出缩放模式（Esc）">退出</button></div>
           <div class="alc-ctrl" id="alc-ctrl">
             <button type="button" class="alc-fm-btn" data-act="recenter" aria-label="回到定位" title="回到定位">◎</button>
             <button type="button" class="alc-fm-btn" data-act="zoom-in" aria-label="放大" title="放大">+</button>
@@ -2176,8 +2153,6 @@ class AmapLocationCard extends HTMLElement {
       listBody: this._shadow.querySelector('#alc-list-body'),
       listTotal: this._shadow.querySelector('#alc-list-total'),
       gesture: this._shadow.querySelector('#alc-gesture'),
-      zoomHint: this._shadow.querySelector('#alc-zoom-hint'),
-      zoomLevel: this._shadow.querySelector('#alc-zoom-level'),
       amapPop: this._shadow.querySelector('#alc-amap-pop'),
     };
     // 地图容器（高德 Map 与简化视图共用同一节点）
@@ -3046,42 +3021,11 @@ class AmapLocationCard extends HTMLElement {
       .forEach((b) => { b.hidden = !on; });
   }
 
-  /* ------------------------------- 点按进入的缩放模式（两种地图共用） */
-
-  /** 切换“缩放模式”：开启后单指上下拖动改缩放、横向拖动仍平移；再点一下退出 */
-  _setZoomMode(on) {
-    this._zoomMode = !!on;
-    if (this._zoomMode) { ALC_ZOOM_ACTIVE = this; _bindZoomEsc(); }
-    else if (ALC_ZOOM_ACTIVE === this) ALC_ZOOM_ACTIVE = null;
-    if (this._fbMap) this._fbMap._zoomMode = this._zoomMode;   // 同步到简化视图
-    const g = this._els && this._els.gesture;
-    const hint = this._els && this._els.zoomHint;
-    if (g) g.classList.toggle('alc-zoom-mode', this._zoomMode);
-    if (hint) hint.classList.toggle('show', this._zoomMode);
-    if (this._zoomMode) this._updateZoomLevel();   // 进入时显示当前级别
-    // 退出时确保动画/状态复位
-    if (!this._zoomMode) {
-      this._zoomDragStart = null;
-      if (this._fbMap) this._fbMap._zoomDragged = false;
-    }
-  }
-
-  /** 把当前缩放级别写进提示条（两种底图共用，拖动时实时刷新） */
-  _updateZoomLevel() {
-    const el = this._els && this._els.zoomLevel;
-    if (!el) return;
-    let z = null;
-    if (this._mapMode === 'amap' && this._map) z = toNum(this._map.getZoom());
-    else if (this._fbMap) z = toNum(this._fbMap.zoom);
-    if (z !== null) el.textContent = String(clamp(Math.round(z), 3, 19));
-  }
-
-  /** 缩放模式下按纵向总位移改缩放：每 60px 一级，基于起始 zoom 计算，锚定在按下点 */
+  /** 单指纵向拖动的平滑缩放：每 60px 一级、级别取浮点（不取整）→ 连续跟手，无跳级 */
   _zoomByDrag(startZoom, totalDy, anchor) {
-    const z = clamp(Math.round(startZoom - totalDy / 60), 3, 19);  // 上滑(dy<0)放大
+    const z = clamp(startZoom - totalDy / 60, 3, 19);   // 上滑(dy<0)放大，保留小数
     if (this._mapMode === 'amap') this._amapZoomAround(anchor, z);
     else if (this._fbMap) this._fbMap.setZoom(z, true, true);
-    this._updateZoomLevel();
   }
 
   /* ------------------------------- 高德底图手势接管（拖拽 / 缩放 / 点选） */
@@ -3099,35 +3043,33 @@ class AmapLocationCard extends HTMLElement {
     if (!layer || this._gesturesBound) return;
     this._gesturesBound = true;
     const pointers = new Map();
-    let pan = null;        // {x, y, center} 拖拽起点
+    let drag = null;       // 单指起点：{x, y, center, zoom, anchor, axis, moved}
     let pinch = null;      // {dist, zoom} 捏合起点
     let downAt = 0;
-    let movedFar = false;
+    const AXIS_TH = 6;     // 超过 6px 才判定方向，避免抖动
     const dist2 = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
+    const makeDrag = (x, y) => {
+      const wrap = this._els.mapWrap.getBoundingClientRect();
+      return {
+        x, y,
+        center: this._map ? this._map.getCenter() : null,
+        zoom: toNum(this._map && this._map.getZoom()) || 16,
+        anchor: { x: x - wrap.left, y: y - wrap.top },
+        axis: null,          // null 未定 | 'pan' 平移 | 'zoom' 缩放
+        moved: false,
+      };
+    };
 
     layer.addEventListener('pointerdown', (e) => {
       if (!this._map || this._mapMode !== 'amap') return;
       try { layer.setPointerCapture(e.pointerId); } catch (err) { /* ignore */ }
       pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
       if (pointers.size === 1) {
-        pan = { x: e.clientX, y: e.clientY, center: this._map.getCenter() };
+        drag = makeDrag(e.clientX, e.clientY);
         downAt = Date.now();
-        movedFar = false;
-        // 缩放模式：记录起始 zoom 与按下点（锚点）
-        if (this._zoomMode) {
-          this._zoomDragStart = {
-            y: e.clientY,
-            zoom: toNum(this._map.getZoom()) || 16,
-            anchor: (() => {
-              const wrap = this._els.mapWrap.getBoundingClientRect();
-              return { x: e.clientX - wrap.left, y: e.clientY - wrap.top };
-            })(),
-          };
-        }
       } else if (pointers.size === 2) {
-        pan = null;
-        downAt = 0;                      // 捉合后不再判定为轻点
-        movedFar = true;
+        drag = null;
+        downAt = 0;                      // 捏合后不再判定为轻点
         const pts = [...pointers.values()];
         pinch = { dist: dist2(pts[0], pts[1]), zoom: toNum(this._map.getZoom()) || 16 };
       }
@@ -3141,9 +3083,8 @@ class AmapLocationCard extends HTMLElement {
         const pts = [...pointers.values()];
         const d = dist2(pts[0], pts[1]);
         if (pinch.dist > 0 && d > 0) {
-          const z = clamp(pinch.zoom + Math.log2(d / pinch.dist), 3, 19);
+          const z = clamp(pinch.zoom + Math.log2(d / pinch.dist), 3, 19);   // 浮点连续
           // 锚定在双指中点缩放：手指按住的地理位置在缩放前后不动。
-          // 绕地图中心缩放会让指下的内容滑走，用户看到的就是「点在乱跑」。
           const wrap = this._els.mapWrap.getBoundingClientRect();
           const mid = {
             x: (pts[0].x + pts[1].x) / 2 - wrap.left,
@@ -3153,29 +3094,30 @@ class AmapLocationCard extends HTMLElement {
         }
         return;
       }
-      // 缩放模式：单指纵向拖动改缩放（锚定按下点），不做平移
-      if (this._zoomMode && this._zoomDragStart && pointers.size === 1) {
-        const dy = e.clientY - this._zoomDragStart.y;
-        if (Math.abs(dy) > 3) movedFar = true;
-        e.preventDefault();
-        this._zoomByDrag(this._zoomDragStart.zoom, dy, this._zoomDragStart.anchor);
-        this._userPannedAt = Date.now();
-        return;
+      if (!drag) return;
+      const dx = e.clientX - drag.x;
+      const dy = e.clientY - drag.y;
+      // 首段位移判定方向：纵向占优→缩放，否则平移；一旦锁定本次拖动不再切换
+      if (!drag.axis && Math.hypot(dx, dy) >= AXIS_TH) {
+        drag.axis = Math.abs(dy) > Math.abs(dx) * 1.2 ? 'zoom' : 'pan';
       }
-      if (!pan) return;
-      const dx = e.clientX - pan.x;
-      const dy = e.clientY - pan.y;
-      if (!movedFar && Math.hypot(dx, dy) > 5) movedFar = true;
-      try {
-        const c0 = this._map.lngLatToContainer(pan.center);
-        if (c0) {
-          const next = this._map.containerToLngLat([c0.x - dx, c0.y - dy]);
-          // 立即生效：拖拽要 1:1 跟手，动画平移会滞后/橡皮筋
-          if (next) this._map.setCenter(next, true);
-        }
-      } catch (err) { /* ignore */ }
+      if (!drag.axis) return;
+      if (!drag.moved) drag.moved = true;
+      e.preventDefault();
+      if (drag.axis === 'zoom') {
+        this._zoomByDrag(drag.zoom, dy, drag.anchor);   // 浮点平滑，锚定按下点
+      } else {
+        try {
+          const c0 = this._map.lngLatToContainer(drag.center);
+          if (c0) {
+            const next = this._map.containerToLngLat([c0.x - dx, c0.y - dy]);
+            // 立即生效：拖拽要 1:1 跟手，动画平移会滞后/橡皮筋
+            if (next) this._map.setCenter(next, true);
+          }
+        } catch (err) { /* ignore */ }
+        this._placeAmapPopup();
+      }
       this._userPannedAt = Date.now();
-      this._placeAmapPopup();
     });
 
     const endPointer = (e) => {
@@ -3189,25 +3131,22 @@ class AmapLocationCard extends HTMLElement {
           this._onViewportChanged();      // 捏合结束 → 自动半径重算
           return;
         }
-        if (pan) {
-          pan = null;
+        if (drag) {
+          const axis = drag.axis;
+          drag = null;
           const dt = Date.now() - downAt;
-          if (!movedFar && downAt && dt < 600) {
-            const hitPin = this._amapTap(e.clientX, e.clientY);
-            // 点空白：切换缩放模式（点标记已在 _amapTap 里退出）
-            if (!hitPin) this._setZoomMode(!this._zoomMode);
-          }
-          else {
+          if (!axis && downAt && dt < 600) {
+            this._amapTap(e.clientX, e.clientY);   // 轻点：命中标记开弹窗 / 点空白关弹窗
+          } else {
             this._userPannedAt = Date.now();
-            this._onViewportChanged();    // 平移结束 → 自动半径重算
+            this._onViewportChanged();            // 平移/缩放结束 → 自动半径重算
           }
           downAt = 0;
         }
       } else if (pointers.size === 1) {
         pinch = null;
         const p = [...pointers.values()][0];
-        pan = { x: p.x, y: p.y, center: this._map ? this._map.getCenter() : null };
-        movedFar = true;
+        drag = makeDrag(p.x, p.y);                // 剩一根手指：重新开始方向判定
       }
     };
     layer.addEventListener('pointerup', endPointer);
@@ -3282,7 +3221,6 @@ class AmapLocationCard extends HTMLElement {
     });
     if (best) {
       this._onPinClick(best);
-      if (this._zoomMode) this._setZoomMode(false);   // 点标记开弹窗时退出缩放模式
       return true;
     }
     this._closeAmapPopup();   // 点空白收弹窗（对齐高德 closeWhenClickMap）
@@ -3384,11 +3322,6 @@ class AmapLocationCard extends HTMLElement {
       onBlankTap: () => this._closeAmapPopup(),
       onViewChange: () => { this._userPannedAt = Date.now(); this._renderStatus(); this._onViewportChanged(); },
       onZoom: () => this._onViewportChanged(),
-      onZoomModeToggle: (on) => this._setZoomMode(on),
-      onZoomLevel: (z) => {
-        const el = this._els && this._els.zoomLevel;
-        if (el) el.textContent = String(clamp(Math.round(z), 3, 19));
-      },
     });
     this._fbMap._recenterRequest = () => this._recenter();
     this._renderPins();
@@ -3428,9 +3361,6 @@ class AmapLocationCard extends HTMLElement {
   }
 
   _teardownMap() {
-    // 重建地图时复位缩放模式：否则旧手势层的 ns-resize 光标 / hint 会残留到新底图，
-    // 而新底图的 _zoomDragStart 还没建立，出现"显示缩放模式却拖不动"的错位状态
-    if (this._zoomMode) this._setZoomMode(false);
     clearTimeout(this._mapTimeout);
     clearTimeout(this._mapTimeout2);
     clearTimeout(this._glTimer);
@@ -3455,7 +3385,6 @@ class AmapLocationCard extends HTMLElement {
 
   _teardownAll() {
     this._teardownMap();
-    if (ALC_ZOOM_ACTIVE === this) ALC_ZOOM_ACTIVE = null;
     clearTimeout(this._trailing);
     clearTimeout(this._mapTimeout);
     clearTimeout(this._listResizeTimer);
@@ -4046,11 +3975,6 @@ class AmapLocationCard extends HTMLElement {
       }
       return;
     }
-
-    if (toolbarAct === 'exit-zoom') { e.preventDefault(); this._setZoomMode(false); return; }
-
-    // 用户改用工具栏按钮 = 退出点按缩放模式，回到常规交互，避免两种缩放入口状态打架
-    if (toolbarAct && this._zoomMode) this._setZoomMode(false);
 
     if (toolbarAct === 'zoom-in' || toolbarAct === 'zoom-out') {
       const dz = toolbarAct === 'zoom-in' ? 1 : -1;
@@ -4812,22 +4736,6 @@ ha-card { overflow:hidden; }
 /* 手势接管层：拖拽 / 捏合 / 滚轮 / 轻点都在这里发生（JSAPI 2.0 自身管线在 Shadow DOM 下失效） */
 .alc-gesture { position:absolute; inset:0; z-index:10; cursor:grab; }
 .alc-gesture:active { cursor:grabbing; }
-/* 点按进入的缩放模式：上下拖动改缩放，光标变 ns-resize */
-.alc-gesture.alc-zoom-mode { cursor:ns-resize; }
-.alc-zoom-hint { position:absolute; left:50%; top:10px; transform:translateX(-50%); z-index:22;
-  display:flex; align-items:center; gap:10px; padding:5px 6px 5px 12px; border-radius:999px;
-  font-size:12px; line-height:1.2; white-space:nowrap;
-  background:rgba(18,22,30,.82); color:#fff; box-shadow:0 2px 8px rgba(0,0,0,.28);
-  pointer-events:none; opacity:0; transition:opacity .18s ease; }
-.alc-zoom-hint.show { opacity:1; }
-/* 整条提示保持 pointer-events:none，只让"退出"按钮可点 —— 文字区域的手势穿透到地图，
-   否则用户按住提示条那段就没法上下拖动缩放了 */
-.alc-zoom-hint-text b { font-variant-numeric:tabular-nums; color:#7dd3fc; }
-.alc-zoom-hint-exit { pointer-events:auto; cursor:pointer; border:1px solid rgba(255,255,255,.28);
-  background:rgba(255,255,255,.12); color:#fff; font-size:11px; line-height:1;
-  padding:4px 9px; border-radius:999px; }
-.alc-zoom-hint-exit:hover { background:rgba(255,255,255,.22); }
-.alc-zoom-hint-exit:focus-visible { outline:2px solid #7dd3fc; outline-offset:1px; }
 
 /* 地图右下角控件列：回到定位 → + → − → 列表（两种底图共用。
    高德自带 ToolBar 在 Shadow DOM 下不可点，所以这里全自绘） */
